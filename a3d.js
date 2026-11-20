@@ -4,30 +4,84 @@ const scoreMapping = {
     2: 50,
     1: 100
 };
+const MAX_GAMEPAD_PLAYERS = 4; // the HUD has elements for gamepads 0-3 only
+const MAX_FRAME_TIME = 0.1; // seconds; longer frames (e.g. a hidden tab) are clamped
+const EXPLOSION_LIGHT_FADE = 2; // seconds
+// Every bullet (3 per player), explosion, engine glow and the saucer borrow a light from this pool.
+// 5 players x (3 bullets + 1 engine) + 1 saucer = 21, leaving the rest for explosions.
+const LIGHT_POOL_SIZE = 32;
+const UNIFORMS_PER_POINT_LIGHT = 4; // fragment uniform vectors used per point light by the lit materials
+const RESERVED_FRAGMENT_UNIFORMS = 64; // left for the materials' other uniforms
+const CAMERA_VIEW_SIZE = 20;
 const audioContext = new (window.AudioContext || window.webkitAudioContext)(), shotDelay = 0.1; // seconds
 const loader = new THREE.OBJLoader();
-let particleSystem = new THREE.Points(particleGeometry, particleShaderMaterial);
-let scene, camera, renderer, asteroidGroup, particlesGroup, starField,
+let scene, camera, renderer, asteroidGroup, starField,
     level = 1, blinkDuration = 0.2, maxSpeed = 1;
 let clock = new THREE.Clock();
 let startScreen = true, endScreen = false;
 let partyMode = false, debugMode = false;
+let animationFrameId = null, screenLoopFrameId = null;
+const MUSIC_CHECK_INTERVAL = 1000; // ms between checks of the music player
+let lastMusicCheck = 0;
 
-let thrustLights = []; // Array to hold thrust lights
-let thrustParticles = []; // Array to hold thrust particles
+let lightPool; // created per scene by init()
+let explosionLights = []; // {light, life} entries for fading explosion lights
 let saucer, player, players = new Map();
+
+// Shared resources, created once and reused by every bullet and asteroid.
+const bulletGeometry = new THREE.SphereGeometry(0.1, 8, 8);
+const bulletMaterial = new THREE.MeshPhongMaterial({color: 0xff0000});
+const asteroidMaterial = new THREE.MeshLambertMaterial({color: 0x8B4513});
+const asteroidGeometries = {};
+const spawnSequence = generateSpiralSequence(12);
+const thrustColor = new THREE.Color(0xff6600);
+// Scratch objects reused every frame instead of allocating new ones
+const tmpOffset = new THREE.Vector3();
+const tmpThrustVelocity = new THREE.Vector3();
+const tmpThrustPosition = new THREE.Vector3();
 
 resetReadyPanel();
 document.getElementById("playerStatus").style.display = "flex";
 
 const keysPressed = {};
-document.addEventListener('keydown', (event) => keysPressed[event.key] = true);
+document.addEventListener('keydown', (event) => {
+    keysPressed[event.key] = true;
+    if (!event.repeat) handleToggleKey(event.key);
+});
 document.addEventListener('keyup', (event) => keysPressed[event.key] = false);
+window.addEventListener('resize', onWindowResize, false);
 let playerModel, pmUrl = "models/a-tri.obj";
+
+/**
+ * Handles keys that toggle a setting once per key press (not once per frame while held).
+ * @param {string} key - The `KeyboardEvent.key` value.
+ */
+function handleToggleKey(key) {
+    if (startScreen || endScreen || !player || !player.ready) return;
+    switch (key) {
+        case 'c':
+            partyMode = !partyMode;
+            break;
+        case 'd':
+            debugMode = !debugMode;
+            document.getElementById("debug").style.display = debugMode ? "flex" : "none";
+            break;
+        case 'i':
+            if (debugMode) {
+                player.isInvulnerable = !player.isInvulnerable;
+                if (!player.isInvulnerable) player.invulnerableTimePassed = 0;
+            }
+            break;
+    }
+}
 
 // Add event listeners for gamepad connection and disconnection
 window.addEventListener('gamepadconnected', (event) => {
     console.log('Gamepad connected:', event.gamepad);
+    if (event.gamepad.index >= MAX_GAMEPAD_PLAYERS) {
+        console.warn(`Only gamepads 0-${MAX_GAMEPAD_PLAYERS - 1} can play; ignoring gamepad ${event.gamepad.index}`);
+        return;
+    }
 
     // Create a new player object for the connected gamepad
     const color = new THREE.Color(`hsl(${Math.random() * 360}, 100%, 50%)`);
@@ -35,7 +89,7 @@ window.addEventListener('gamepadconnected', (event) => {
     newPlayer.invulnerablePhase = new InvulnerablePhase(newPlayer);
     newPlayer.playerMesh.name = "player" + event.gamepad.index;
 
-    // Add the new player to the players array
+    // Add the new player to the players map
     players.set(event.gamepad.index, newPlayer);
 });
 
@@ -47,11 +101,14 @@ window.addEventListener('gamepaddisconnected', (event) => {
     let playerObj = players.get(removedPad);
 
     if (playerObj !== undefined) {
-        // Remove the player's mesh from the scene
-        if (!startScreen || !endScreen)
+        // Remove the player's objects from the scene (there is no scene before the first game starts)
+        if (scene) {
             scene.remove(playerObj.playerMesh);
+            lightPool.release(playerObj.thrustLight);
+            playerObj.thrustLight = null;
+            playerObj.bullets.forEach(removeBullet);
+        }
 
-        // Remove the player from the players array
         players.delete(removedPad);
         const pg = "player" + playerObj.gamepadIndex;
         document.getElementById(pg + "Score").style.display = "none";
@@ -66,6 +123,50 @@ loadSound('sounds/explosion.mp3').then(buffer => explosionSound = buffer);
 loadSound('sounds/warp.mp3').then(buffer => warpSound = buffer);
 
 /**
+ * Gets every player: the keyboard player first, then the gamepad players.
+ * @returns {Array<Player>} - All players, whether or not they are ready.
+ */
+function getAllPlayers() {
+    return player ? [player, ...players.values()] : [...players.values()];
+}
+
+/**
+ * Gets the localStorage key of a player's high score.
+ * @param {Player} p - The player.
+ * @returns {string} - The key.
+ */
+function highScoreKey(p) {
+    return `player${p.gamepadIndex === null ? "KB" : p.gamepadIndex}Score`;
+}
+
+/**
+ * Reads a stored high score.
+ * @param {string} key - The localStorage key.
+ * @returns {number} - The stored score, or 0 if there is none or storage is unavailable.
+ */
+function getHighScore(key) {
+    try {
+        const value = parseInt(localStorage.getItem(key), 10);
+        return Number.isFinite(value) ? value : 0;
+    } catch (e) {
+        return 0;
+    }
+}
+
+/**
+ * Stores a high score, ignoring storage errors (e.g. private browsing).
+ * @param {string} key - The localStorage key.
+ * @param {number} score - The score to store.
+ */
+function setHighScore(key, score) {
+    try {
+        localStorage.setItem(key, String(score));
+    } catch (e) {
+        /* storage unavailable */
+    }
+}
+
+/**
  * Resets the player ready panel to default state and updates high scores.
  */
 function resetReadyPanel() {
@@ -73,19 +174,12 @@ function resetReadyPanel() {
     let statusPanels = document.getElementById('playerStatus')
         .querySelectorAll('.scoreDisplay');
     statusPanels.forEach(panel => {
-        const pl = "Player" + (i === -1 ? "KB" : i) + "Score";
-        let pStr = `<span style="color: red">Player ${i === -1 ? "KB" : i + 1} Not Ready</span>`;
-        let cs,
-            hs = localStorage.getItem("p" + pl.substring(1)) || 0;
-        try {
-            cs = players.get(i).score;
-        } catch (e) {
-            cs = 0;
-        }
-        hs = hs < cs ? cs : hs;
-        pStr += "High score: " + hs;
+        const p = i === -1 ? player : players.get(i);
+        const key = `player${i === -1 ? "KB" : i}Score`;
+        const hs = Math.max(getHighScore(key), p ? p.score : 0);
         panel.style.color = "white";
-        panel.innerHTML = pStr;
+        panel.innerHTML = `<span style="color: red">Player ${i === -1 ? "KB" : i + 1} Not Ready</span><br>` +
+            `High score: ${hs}`;
         i++;
     });
 }
@@ -124,35 +218,62 @@ function checkMusic() {
 }
 
 /**
+ * Runs checkMusic at most once per MUSIC_CHECK_INTERVAL, since it queries the player's shadow DOM.
+ */
+function checkMusicThrottled() {
+    const now = performance.now();
+    if (now - lastMusicCheck < MUSIC_CHECK_INTERVAL) return;
+    lastMusicCheck = now;
+    checkMusic();
+}
+
+/**
+ * Schedules the start/end screen loop, unless it is already scheduled.
+ */
+function startScreenLoop() {
+    if (screenLoopFrameId === null)
+        screenLoopFrameId = requestAnimationFrame(screenLoop);
+}
+
+/**
  * Game loop that handles start and end screen updates.
  */
 function screenLoop() {
-    const d = clock.getDelta();
+    screenLoopFrameId = null;
+    const d = Math.min(clock.getDelta(), MAX_FRAME_TIME);
     handleGamepadInput(d);
     updateKBPlayer(d);
     if (!startScreen && !endScreen) {
-        checkMusic();
+        checkMusicThrottled();
         return;
     }
-    requestAnimationFrame(screenLoop);
+    startScreenLoop();
 }
 
 window.onload = () => {
     document.getElementById('startScreen').style.display = 'flex';
+    document.getElementById('startButton').addEventListener('click', startGame);
+    document.getElementById('restartButton').addEventListener('click', restartGame);
+
+    const createKeyboardPlayer = () => {
+        player = new Player(0x00FF00, null);
+        player.lives = 0;
+        player.invulnerablePhase = new InvulnerablePhase(player);
+        startScreenLoop();
+    };
     loader.load(
         pmUrl,
         function (obj) {
             playerModel = obj.clone();
-            player = new Player(0x00FF00, null);
-            player.lives = 0;
-            player.invulnerablePhase = new InvulnerablePhase(player);
-            requestAnimationFrame(screenLoop);
+            createKeyboardPlayer();
         },
         function (xhr) {
             console.log(pmUrl + ' ' + (xhr.loaded / xhr.total * 100) + '% loaded');
         },
         function (err) {
-            console.error('An error happened');
+            // Fall back to the built-in cone model so the game is still playable
+            console.error('Could not load ' + pmUrl, err);
+            createKeyboardPlayer();
         });
 };
 
@@ -169,9 +290,10 @@ function loadSound(url) {
 
 /**
  * Plays the provided sound buffer.
- * @param {AudioBuffer} buffer - The audio buffer to play.
+ * @param {AudioBuffer} buffer - The audio buffer to play. Ignored if it has not finished loading.
  */
 function playSound(buffer) {
+    if (!buffer) return;
     const source = audioContext.createBufferSource();
     source.buffer = buffer;
     source.connect(audioContext.destination);
@@ -197,13 +319,11 @@ function restartGame() {
     document.getElementById('gameOverScreen').style.display = 'none';
     level = 1;
     endScreen = false;
-    player.score = 0;
-    player.isInvulnerable = false;
-    player.bullets = [];
-    players.forEach((p) => {
+    getAllPlayers().forEach((p) => {
         p.lives = 0;
         p.score = 0;
         p.isInvulnerable = false;
+        p.invulnerableTimePassed = 0;
         p.bullets = [];
     });
     init();
@@ -213,56 +333,64 @@ function restartGame() {
  * Initializes the game, setting up the scene, players, and other components.
  */
 function init() {
+    // Stop any loop left over from the previous screen so two loops never run at once
+    cancelAnimationFrame(animationFrameId);
+    cancelAnimationFrame(screenLoopFrameId);
+    screenLoopFrameId = null;
+
+    Saucer.reset(); // before the scene and light pool are replaced
+
     document.getElementById("debug").style.display = debugMode ? "flex" : "none";
     document.getElementById("playerStatus").style.display = "none";
-    scene = new THREE.Scene();
-    particlesGroup = new THREE.Group();
-    scene.add(particlesGroup);
-    scene.add(particleSystem);
     setupCamera();
     setupRenderer();
-    if (player.ready) {
-        setupPlayer(player);
-        document.getElementById("playerScore").style.display = "flex";
-        document.getElementById("playerLives").style.display = "flex";
-    } else {
-        document.getElementById("playerScore").style.display = "none";
-        document.getElementById("playerLives").style.display = "none";
-    }
-    players.forEach((p) => {
-        setupPlayer(p);
-        const pg = "player" + p.gamepadIndex;
-        if (p.ready) {
-            document.getElementById(pg + "Score").style.display = "flex";
-            document.getElementById(pg + "Lives").style.display = "flex";
-        } else {
-            document.getElementById(pg + "Score").style.display = "none";
-            document.getElementById(pg + "Lives").style.display = "none";
-        }
-    });
+    scene = new THREE.Scene();
+    lightPool = new LightPool(scene, getLightPoolSize());
+    scene.add(particleSystem);
+    resetParticles();
+    explosionLights = [];
+    getAllPlayers().forEach(setupPlayer); // also hides the HUD of players that are not ready
+
     // Create and spawn saucers
     Saucer.spawnRandomly(scene, pickRandomPlayer(), 'models/saucer.obj');
 
     setupStarField();
     setupLighting();
     setupAsteroids();
-    setupEventListeners();
     updateScoreDisplay();
     updateLivesDisplay();
     animate();
 }
 
 /**
+ * Gets how many pooled lights to create: LIGHT_POOL_SIZE, or fewer if the GPU cannot fit that many in a shader.
+ * @returns {number} - The pool size.
+ */
+function getLightPoolSize() {
+    const maxUniforms = renderer.capabilities.maxFragmentUniforms;
+    const fits = Math.floor((maxUniforms - RESERVED_FRAGMENT_UNIFORMS) / UNIFORMS_PER_POINT_LIGHT);
+    return Math.max(4, Math.min(LIGHT_POOL_SIZE, fits));
+}
+
+/**
+ * Sets the orthographic camera's frustum to match the window's aspect ratio.
+ */
+function fitCameraToWindow() {
+    const cameraWidth = CAMERA_VIEW_SIZE * (window.innerWidth / window.innerHeight);
+    camera.left = cameraWidth / -2;
+    camera.right = cameraWidth / 2;
+    camera.top = CAMERA_VIEW_SIZE / 2;
+    camera.bottom = CAMERA_VIEW_SIZE / -2;
+    camera.updateProjectionMatrix();
+}
+
+/**
  * Sets up the game camera with orthographic projection.
  */
 function setupCamera() {
-    const aspectRatio = window.innerWidth / window.innerHeight;
-    const viewSize = 20;
-    const cameraWidth = viewSize * aspectRatio;
-    const cameraHeight = viewSize;
-    camera = new THREE.OrthographicCamera(
-        cameraWidth / -2, cameraWidth / 2, cameraHeight / 2, cameraHeight / -2, 1, 2000);
+    camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 1, 2000);
     camera.position.z = 50;
+    fitCameraToWindow();
 }
 
 /**
@@ -275,6 +403,7 @@ function setupRenderer() {
         });
         document.body.appendChild(renderer.domElement);
     }
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2)); // sharp on high-DPI screens, capped for speed
     renderer.setSize(window.innerWidth, window.innerHeight);
 }
 
@@ -324,6 +453,10 @@ function generateSpiralSequence(n) {
  * Sets up the star field in the game scene.
  */
 function setupStarField() {
+    if (starField) { // free the previous game's GPU resources
+        starField.geometry.dispose();
+        starField.material.dispose();
+    }
     const starsGeometry = new THREE.BufferGeometry();
     const starsCount = 1000;
     const positions = new Float32Array(starsCount * 3);
@@ -377,25 +510,16 @@ function setupLighting() {
  */
 function setupAsteroids() {
     asteroidGroup = new THREE.Group();
-    particlesGroup = new THREE.Group();
     scene.add(asteroidGroup);
-    scene.add(particlesGroup);
     addAsteroids(3, level + 2);
-}
-
-/**
- * Sets up event listeners for window resize and other events.
- */
-function setupEventListeners() {
-    window.addEventListener('resize', onWindowResize, false);
 }
 
 /**
  * Handles window resize events, adjusting camera and renderer settings.
  */
 function onWindowResize() {
-    camera.aspect = window.innerWidth / window.innerHeight;
-    camera.updateProjectionMatrix();
+    if (!camera || !renderer) return; // no game running yet
+    fitCameraToWindow();
     renderer.setSize(window.innerWidth, window.innerHeight);
 }
 
@@ -404,8 +528,8 @@ function onWindowResize() {
  */
 function updateScoreDisplay() {
     document.getElementById('playerScore').innerText = 'Score: ' + player.score;
-    players.forEach((player, key) => {
-        updatePlayerScoreDisplay(key, player.score);
+    players.forEach((p, key) => {
+        updatePlayerScoreDisplay(key, p.score);
     });
 }
 
@@ -429,12 +553,9 @@ function updateLivesDisplay() {
  */
 function addAsteroids(size, number, pos) {
     const newAsteroids = [];
-    const material = new THREE.MeshLambertMaterial({
-        color: 0x8B4513
-    });
+    const geometry = getAsteroidGeometry(size);
     for (let i = 0; i < number; i++) {
-        const geometry = getAsteroidGeometry(size);
-        const asteroid = new THREE.Mesh(geometry, material);
+        const asteroid = new THREE.Mesh(geometry, asteroidMaterial);
 
         setPosition(asteroid, pos);
         setVelocity(asteroid);
@@ -448,19 +569,18 @@ function addAsteroids(size, number, pos) {
 }
 
 /**
- * Gets the geometry for an asteroid of a specified size.
+ * Gets the (shared) geometry for an asteroid of a specified size.
  * @param {number} size - The size of the asteroid.
  * @returns {THREE.DodecahedronBufferGeometry} - The geometry of the asteroid.
  */
 function getAsteroidGeometry(size) {
-    switch (size) {
-        case 3:
-            return new THREE.DodecahedronBufferGeometry(2, 0);
-        case 2:
-            return new THREE.DodecahedronBufferGeometry(1, 0);
-        case 1:
-            return new THREE.DodecahedronBufferGeometry(0.5, 0);
+    if (!asteroidGeometries[size]) {
+        const radius = {3: 2, 2: 1, 1: 0.5}[size];
+        const geometry = new THREE.DodecahedronBufferGeometry(radius, 0);
+        geometry.computeBoundingSphere(); // collision checks need it before the first render
+        asteroidGeometries[size] = geometry;
     }
+    return asteroidGeometries[size];
 }
 
 /**
@@ -493,7 +613,7 @@ function setPosition(as, pos) {
 }
 
 /**
- * Sets the velocity of an asteroid.
+ * Sets the velocity of an asteroid, in units per frame at 60 fps.
  * @param {THREE.Mesh} a - The asteroid to set velocity for.
  */
 function setVelocity(a) {
@@ -508,24 +628,21 @@ function setVelocity(a) {
  * @param {THREE.Mesh} as - The asteroid to set rotation for.
  */
 function setRotation(as) {
-    const upVector = new THREE.Vector3(0, 0, 1);
-    as.rotationAxis = new THREE.Vector3().crossVectors(as.velocity, upVector).normalize();
-    as.rotationSpeedMagnitude = as.velocity.length() * 0.05;
     as.rotationSpeed = {
         x: (Math.random() < 0.5 ? 1 : -1) * (Math.random() * 0.05 + 0.5), // Random rotation along the x-axis
         y: (Math.random() < 0.5 ? 1 : -1) * (Math.random() * 0.05 + 0.5), // Random rotation along the y-axis
-        z: 0, // Consistent spin in one direction along the z-axis
+        z: 0, // No spin along the z-axis
     };
 }
 
 /**
  * Updates the score for a specified player.
- * @param {number} value - The score value to add.
+ * @param {number} value - The scoreMapping key (asteroid size, or 4 for a saucer).
  * @param {Object} owner - The player object to update.
  */
 function updateScore(value, owner) {
     owner.score += scoreMapping[value] || 0;
-    if (owner.score >= (10000 * (owner.livesGranted + 1))) {
+    while (owner.score >= (10000 * (owner.livesGranted + 1))) {
         owner.lives++;
         owner.livesGranted++;
     }
@@ -556,99 +673,96 @@ function explodeAsteroid(as, owner) {
     asteroidGroup.remove(as);
     playSound(explosionSound);
 
-    // Create a point light at the asteroid's position
-    const explosionLight = new THREE.PointLight(0xffffff, 5, 20); // white light, intensity 1, distance 10
-    explosionLight.position.copy(as.position);
-    scene.add(explosionLight);
+    // A pooled light at the asteroid's position, faded out by updateExplosionLights
+    const explosionLight = lightPool.acquire(0xffffff, 5, 20, as.position);
+    if (explosionLight)
+        explosionLights.push({light: explosionLight, life: EXPLOSION_LIGHT_FADE});
+}
 
-    // Make the light fade out and remove it after a short duration
-    let lightIntensity = 5;
-    const fadeDuration = 2; // Duration in seconds for the light to fade out
-    const fadeStep = (delta) => {
-        lightIntensity -= delta / fadeDuration; // Calculate the new intensity
-        if (lightIntensity <= 0) {
-            scene.remove(explosionLight); // Remove the light from the scene
-        } else {
-            explosionLight.intensity = lightIntensity; // Update the light's intensity
-            requestAnimationFrame(fadeStep); // Continue fading
+/**
+ * Fades explosion lights and returns the expired ones to the pool.
+ * @param {number} d - The time elapsed since the last frame.
+ */
+function updateExplosionLights(d) {
+    explosionLights = explosionLights.filter((entry) => {
+        entry.life -= d;
+        if (entry.life <= 0) {
+            lightPool.release(entry.light);
+            return false;
         }
-    };
-    requestAnimationFrame(fadeStep);
+        entry.light.intensity = 5 * entry.life / EXPLOSION_LIGHT_FADE;
+        return true;
+    });
 }
 
 /**
  * Creates a player mesh based on the provided colour.
- * @param {number} color - The colour of the player mesh.
+ * @param {THREE.Color|number} color - The colour of the player mesh.
  * @returns {THREE.Mesh} - The created player mesh.
  */
 function createPlayerMesh(color) {
-    const model = playerModel ?
-        playerModel.children[0].geometry.clone().scale(0.05, 0.05, 0.05).clone() :
+    const geometry = playerModel ?
+        playerModel.children[0].geometry.clone().scale(0.05, 0.05, 0.05) :
         new THREE.ConeGeometry(0.5, 1, 32);
-    return new THREE.Mesh(model, new THREE.MeshPhongMaterial({
+    geometry.computeBoundingSphere(); // collision checks need it before the first render
+    return new THREE.Mesh(geometry, new THREE.MeshPhongMaterial({
         color: color
-    }))
+    }));
 }
 
 /**
- * Creates a thrust trail behind a player.
+ * Creates a thrust trail behind a player from pooled particles and a pooled engine light.
  * @param {Player} p - The player object to create thrust trail for.
  */
 function createThrustTrail(p) {
     const particleCount = 3; // Number of particles to create for each thrust, adjust as needed
-    const geometry = new THREE.SphereGeometry(0.05, 6, 6); // Smaller geometry for particles
-    const material = new THREE.MeshBasicMaterial({
-        color: 0xff6600
-    }); // Orange color for the thrust
+
+    // The base of the ship, in world space
+    tmpOffset.set(0, -0.75, 0).applyQuaternion(p.playerMesh.quaternion);
+    tmpThrustPosition.set(p.playerMesh.position.x + tmpOffset.x, p.playerMesh.position.y + tmpOffset.y, 0);
 
     for (let i = 0; i < particleCount; i++) {
-        const particle = new THREE.Mesh(geometry, material);
-
-        // Position the particles at the base of the cone
-        let offset = new THREE.Vector3(0, -0.75, 0); // Adjust the offset as needed
-        offset.applyQuaternion(p.playerMesh.quaternion);
-        particle.position.set(p.playerMesh.position.x + offset.x,
-            p.playerMesh.position.y + offset.y, 0);
-
         // Give the particles an initial velocity with reduced spread
-        let velocity = new THREE.Vector3(
+        tmpThrustVelocity.set(
             (Math.random() - 0.5) * 0.2, // Reduce the randomness in x component
             -0.5 - Math.random() * 0.1, // Make y component more consistent and downward
-            0 // Reduce the randomness in z component
-        ); //.normalize().multiplyScalar(0.5); // Adjust the scalar as needed
-        velocity.applyQuaternion(p.playerMesh.quaternion);
-
-        particle.life = 0.5; // Particle lifetime in seconds
-        particle.velocity = velocity; // Set particle velocity and lifetime
-
-        particlesGroup.add(particle);
-        thrustParticles.push(particle); // Add to the array of thrust particles
+            0
+        ).applyQuaternion(p.playerMesh.quaternion);
+        createParticle(tmpThrustPosition, tmpThrustVelocity, 0.5, thrustColor, 0.6, true);
     }
 
-    const offset = new THREE.Vector3(0, -0.75, 0);
-    const thrustLight = new THREE.PointLight(0xff6600, 1, 5);
-    thrustLight.position.set(p.playerMesh.position.x + offset.x,
-        p.playerMesh.position.y + offset.y,
-        0);
-    thrustLight.life = 0.3; // Set light life to 300ms
-
-    scene.add(thrustLight);
-    thrustLights.push(thrustLight);
+    // Each thrusting player holds one engine light, which is moved and re-lit while thrust continues
+    if (!p.thrustLight)
+        p.thrustLight = lightPool.acquire(thrustColor, 1, 5);
+    if (p.thrustLight) {
+        p.thrustLight.position.copy(tmpThrustPosition);
+        p.thrustLight.intensity = 1;
+        p.thrustLightLife = 0.3; // Set light life to 300ms
+    }
 }
 
 /**
- * Updates the thrust lights over time, removing expired lights.
+ * Returns engine lights whose glow has expired to the pool.
  * @param {number} d - The time elapsed since the last frame.
  */
 function updateThrustLights(d) {
-    thrustLights = thrustLights.filter((light) => {
-        light.life -= d;
-        if (light.life <= 0) {
-            scene.remove(light);
-            return false;
+    getAllPlayers().forEach((p) => {
+        if (p.thrustLight) {
+            p.thrustLightLife -= d;
+            if (p.thrustLightLife <= 0) {
+                lightPool.release(p.thrustLight);
+                p.thrustLight = null;
+            }
         }
-        return true;
     });
+}
+/**
+ * Removes a bullet's mesh from the scene and returns its light to the pool.
+ * @param {{mesh: THREE.Mesh, light: THREE.PointLight|null}} bullet - The bullet to remove.
+ */
+function removeBullet(bullet) {
+    scene.remove(bullet.mesh);
+    lightPool.release(bullet.light);
 }
 
 /**
@@ -656,55 +770,43 @@ function updateThrustLights(d) {
  * @param {Player} p - The player object that shoots.
  */
 function shoot(p) {
-    // Check if there are already 3 bullets, exit if so
-    if (p !== null) {
-        if (p.bullets.length >= 3) {
-            return;
-        }
-    }
-
     if (p === null || p === undefined) {
-        console.error("shoot() got NULL player")
+        console.error("shoot() got NULL player");
+        return;
     }
-
-    // Get the elapsed time since the last shot
-    const elapsedTime = p.shotClock.getElapsedTime();
+    // Check if there are already 3 bullets, exit if so
+    if (p.bullets.length >= 3) {
+        return;
+    }
 
     // Check if enough time has passed since the last shot
-    if (elapsedTime < shotDelay) {
+    if (p.shotClock.getElapsedTime() < shotDelay) {
         return; // Delay not met, exit the function
     }
 
     // Reset the clock for the next shot
     p.shotClock.start();
 
-    const bulletMesh = new THREE.Mesh(
-        new THREE.SphereGeometry(0.1, 8, 8),
-        new THREE.MeshPhongMaterial({
-            color: 0xff0000
-        }));
-    let offset = new THREE.Vector3(0, 1, 0);
-    offset.applyQuaternion(p.playerMesh.quaternion);
-    bulletMesh.position.set(p.playerMesh.position.x + offset.x,
-        p.playerMesh.position.y + offset.y,
-        p.playerMesh.position.z + offset.z);
+    const bulletMesh = new THREE.Mesh(bulletGeometry, bulletMaterial);
+    tmpOffset.set(0, 1, 0).applyQuaternion(p.playerMesh.quaternion);
+    bulletMesh.position.set(p.playerMesh.position.x + tmpOffset.x,
+        p.playerMesh.position.y + tmpOffset.y,
+        p.playerMesh.position.z + tmpOffset.z);
 
+    // Velocity is in units per frame at 60 fps
     let velocity = new THREE.Vector3(0, 0.5, 0);
     velocity.applyQuaternion(p.playerMesh.quaternion);
     bulletMesh.velocity = velocity;
 
-    // Create a point light and attach it to the bullet
-    let bulletLight = new THREE.PointLight(0xff0000, 2, 10); // Parameters: color, intensity, distance
-    bulletLight.position.set(bulletMesh.position.x, bulletMesh.position.y, bulletMesh.position.z);
+    // A pooled point light follows the bullet (see updateBullets); null if every light is in use
+    const bulletLight = lightPool.acquire(0xff0000, 2, 10, bulletMesh.position);
 
-    bulletMesh.add(bulletLight); // Attach the light to the bullet
     p.bullets.push({
         mesh: bulletMesh,
         light: bulletLight,
         life: 0.38
-    }); // Add the bullet to the bullets array
+    });
 
-    scene.add(bulletLight);
     scene.add(bulletMesh);
     playSound(shootingSound);
 }
@@ -714,178 +816,146 @@ function shoot(p) {
  * @returns {string} - The formatted high score display string.
  */
 function processHighScores() {
-    let hsMap = new Map();
-    let ls = localStorage.getItem("playerKBScore");
-    if (ls === null) {
-        localStorage.setItem("playerKBScore", player.score);
-        hsMap.set("playerKBScore", ls);
-    } else {
-        if (player.score > ls) {
-            ls = player.score;
-            hsMap.set("playerKBScore", ls);
+    const newHighScores = new Set();
+    getAllPlayers().forEach((p) => {
+        const key = highScoreKey(p);
+        if (p.score > getHighScore(key)) {
+            setHighScore(key, p.score);
+            newHighScores.add(p);
         }
-        localStorage.setItem("playerKBScore", ls);
-    }
-    player.shotClock.start();
-    players.forEach((p) => {
         p.ready = false;
         p.shotClock.start();
-        const pGI = `player${p.gamepadIndex}Score`;
-        let ls = localStorage.getItem(pGI);
-        if (ls === null) {
-            localStorage.setItem(pGI, p.score);
-            hsMap.set(p.gamepadIndex, ls);
-        } else {
-            if (p.score > ls) {
-                ls = p.score;
-                hsMap.set(p.gamepadIndex, ls);
-            }
-            localStorage.setItem(pGI, ls);
-        }
     });
 
-    let op = "";
-    players.forEach(p => {
-        let phs = "";
-        if (hsMap.has(p.gamepadIndex))
-            phs = `<br><span class="animated-rainbow-text">New high score!</span>`
-        op += `<li><span class="score-left">Player ${p.gamepadIndex + 1}</span><span class="score-right">${p.score}</span>${phs}</li>`;
-    });
+    const row = (label, p) =>
+        `<li><span class="score-left">${label}</span><span class="score-right">${p.score}</span>` +
+        (newHighScores.has(p) ? `<br><span class="animated-rainbow-text">New high score!</span>` : "") +
+        `</li>`;
+
     let fs = `Game Over! Final scores:<br><ol>`;
-    if (player.score !== 0) {
-        let phs = "";
-        if (hsMap.has("playerKBScore"))
-            phs = `<br><span class="animated-rainbow-text">New high score!</span>`;
-        fs += `<li><span class="score-left">KB Player</span>
-<span class="score-right">${player.score}</span>${phs}</li>`;
-    }
-    fs += `${op}</ol>`;
-    return fs;
+    if (player.score !== 0)
+        fs += row("KB Player", player);
+    players.forEach(p => {
+        fs += row(`Player ${p.gamepadIndex + 1}`, p);
+    });
+    return fs + `</ol>`;
 }
 
 /**
  * Ends the game and displays the game over screen.
  */
 function endGame() {
-    // Check if any player still has lives left
-    const isAnyPlayerAlive = Array.from(players.values()).some(p => p.lives > 0);
+    if (endScreen) return; // several players can die in the same frame
 
-    players.forEach((p) => {
-        if (p.lives === 0 && scene.getObjectByName(p.playerMesh.name) !== null) {
+    getAllPlayers().forEach((p) => {
+        if (p.lives <= 0) {
             p.ready = false;
             scene.remove(p.playerMesh);
         }
     });
 
-    if (player.lives === 0 && scene.getObjectByName(player.playerMesh.name) !== null) {
-        player.ready = false;
-        scene.remove(player.playerMesh);
-    }
-
     // If any player still has lives, return early from the function
-    if (isAnyPlayerAlive || player.lives > 0)
+    if (getAllPlayers().some(p => p.lives > 0))
         return;
 
     endScreen = true;
     let fs = processHighScores();
     resetReadyPanel();
-    document.getElementById("playerStatus").style.display = "flex";
     document.getElementById("finalScore").innerHTML = fs;
     document.getElementById("gameOverScreen").style.display = "flex";
     document.getElementById("playerStatus").style.display = "flex";
-    requestAnimationFrame(screenLoop);
+    startScreenLoop();
 }
 
 /**
  * Checks if a player collides with an asteroid.
  * @param {THREE.Mesh} asteroid - The asteroid to check collision with.
  * @param {number} rad - The radius of the asteroid.
- * @param {Object} p - The player object to check collision for.
+ * @param {Player} p - The player object to check collision for.
  * @returns {boolean} - True if there is a collision, false otherwise.
  */
 function checkAsteroidCollision(asteroid, rad, p) {
-    if (p === null || p === player) {
-        p = player;
-    }
-    if (p.playerMesh.geometry.boundingSphere === null || !p.ready)
+    if (!p.ready || p.isInvulnerable || p.playerMesh.geometry.boundingSphere === null)
         return false;
     const playerRadius = p.playerMesh.geometry.boundingSphere.radius || 0;
-
-    if (p.playerMesh.position.distanceTo(asteroid.position) < rad + playerRadius) {
-        if (!p.isInvulnerable && p.ready) {
-            return true;
-        }
-    }
-    return false;
+    const reach = rad + playerRadius;
+    return p.playerMesh.position.distanceToSquared(asteroid.position) < reach * reach;
 }
 
 /**
  * Checks for collisions between players and asteroids.
  */
 function checkPlayerAsteroidCollisions() {
-    asteroidGroup.children.forEach((asteroid) => {
-        if (asteroid.geometry.boundingSphere === null) {
-            //asteroid.geometry.computeBoundingSphere();
+    const everyone = getAllPlayers(); // once per frame, not once per asteroid
+    // Iterate over a copy: exploding an asteroid removes it from the group
+    asteroidGroup.children.slice().forEach((asteroid) => {
+        if (asteroid.geometry.boundingSphere === null)
             return;
-        }
-        if (player.playerMesh.geometry.boundingSphere === null && player.ready) {
-            //player.geometry.computeBoundingSphere();
-            return;
-        }
         const asteroidRadius = asteroid.geometry.boundingSphere.radius;
-        let collisionBuffer = [];
-
-        let status = checkAsteroidCollision(asteroid, asteroidRadius, player);
-        if (status) {
-            collisionBuffer.push(player);
-        }
-
-        for (let [key, playerData] of players) {
-            let status = checkAsteroidCollision(asteroid, asteroidRadius, playerData);
-            if (status) {
-                collisionBuffer.push(playerData);
-            }
-        }
+        const collisionBuffer = everyone.filter(p => checkAsteroidCollision(asteroid, asteroidRadius, p));
 
         if (collisionBuffer.length > 0) {
             let randomIndex = Math.floor(Math.random() * collisionBuffer.length);
             destroyPlayer(collisionBuffer[randomIndex], asteroid);
         }
     });
-    document.getElementById('dbgInvul').innerText = 'Invulnerable time: ' + player.invulnerableTimePassed;
+    if (debugMode)
+        document.getElementById('dbgInvul').innerText = 'Invulnerable time: ' + player.invulnerableTimePassed;
 }
 
 /**
- * Destroys the player and handles their life count and respawn.
- * @param {Object} p - The player object to destroy.
- * @param {THREE.Mesh} as - The asteroid that collides with the player.
+ * Vibrates a player's gamepad, if it has one that supports it.
+ * @param {Player} p - The player.
  */
-function destroyPlayer(p, as) {
-    p.lives--;
-    updateLivesDisplay();
-    explodeAsteroid(as, p);
+function rumble(p) {
+    if (p.gamepadIndex === null) return;
     try {
         const gamepad = navigator.getGamepads()[p.gamepadIndex];
-        gamepad.vibrationActuator.playEffect("dual-rumble", {
+        const actuator = gamepad && gamepad.vibrationActuator;
+        if (!actuator) return;
+        actuator.playEffect("dual-rumble", {
             startDelay: 0,
             duration: 200,
             weakMagnitude: 1.0,
             strongMagnitude: 1.0,
-        });
+        }).catch(() => { /* rumble not supported */ });
     } catch (e) {
-        /* probable error */
+        /* rumble not supported */
     }
+}
+
+/**
+ * Takes a life from a player, then respawns them or ends the game.
+ * @param {Player} p - The player that was hit.
+ * @returns {boolean} - True if the player has no lives left.
+ */
+function damagePlayer(p) {
+    p.lives--;
+    updateLivesDisplay();
+    rumble(p);
 
     if (p.lives <= 0) {
         endGame();
-    } else {
-        p.isInvulnerable = true;
-        p.invulnerablePhase.reset();
-        createNewParticles(p.playerMesh.position, 3, partyMode);
-        p.playerMesh.position.set(0, 0, 0);
-        p.playerMesh.material.color.set(0xFFD700); // Gold color
-        p.velocity.set(0, 0, 0);
+        return true;
     }
+    p.isInvulnerable = true;
+    p.invulnerableTimePassed = 0;
+    p.invulnerablePhase.reset();
+    createNewParticles(p.playerMesh.position, 3, partyMode);
+    p.playerMesh.position.set(0, 0, 0);
+    p.playerMesh.material.color.set(0xFFD700); // Gold color
+    p.velocity.set(0, 0, 0);
+    return false;
+}
+
+/**
+ * Destroys the player and handles their life count and respawn.
+ * @param {Player} p - The player object to destroy.
+ * @param {THREE.Mesh} as - The asteroid that collides with the player.
+ */
+function destroyPlayer(p, as) {
+    explodeAsteroid(as, p);
+    damagePlayer(p);
 }
 
 /**
@@ -903,52 +973,30 @@ function checkAsteroidsCleared() {
  * Checks for collisions between bullets and asteroids.
  */
 function checkBulletAsteroidCollisions() {
-    function filterBullets(bullet, owner) {
-        let hit = false;
-        asteroidGroup.children.forEach((asteroid) => {
-            if (asteroid.geometry.boundingSphere !== null &&
-                bullet.mesh.position.distanceTo(asteroid.position) < asteroid.geometry.boundingSphere.radius && !hit) {
-                explodeAsteroid(asteroid, owner);
-                hit = true;
-            }
-        });
-        if (hit) {
-            bullet.life = 0;
-            scene.remove(bullet.mesh);
-            scene.remove(bullet.light);
-        }
-        return !hit;
-    }
+    getAllPlayers().forEach((p) => {
+        p.bullets = p.bullets.filter((bullet) => {
+            const asteroid = asteroidGroup.children.find(a => {
+                const sphere = a.geometry.boundingSphere;
+                return sphere !== null && bullet.mesh.position.distanceToSquared(a.position) < sphere.radius * sphere.radius;
+            });
+            if (!asteroid) return true;
 
-    player.bullets = player.bullets.filter((bullet) => {
-        return filterBullets(bullet, player);
-    });
-    players.forEach((cPlayer) => {
-        cPlayer.bullets.filter((bullet) => {
-            return filterBullets(bullet, cPlayer);
+            explodeAsteroid(asteroid, p);
+            removeBullet(bullet);
+            return false;
         });
     });
-    updateScoreDisplay();
 }
 
 /**
- * Picks a random player from the game.
- * @returns {Player} - The randomly selected player.
+ * Picks a random ready player from the game.
+ * @returns {Player} - The randomly selected player, or the keyboard player if none is ready.
  */
 function pickRandomPlayer() {
-    // Combine the player object with the values from the Map
-    const allPlayers = [player, ...Array.from(players.values()).filter(player => player.ready === true)];
-
-    // If the map is empty, default to the player
-    if (players.size === 0) {
+    const candidates = getAllPlayers().filter(p => p.ready);
+    if (candidates.length === 0)
         return player;
-    }
-
-    // Randomly pick an index from the combined array
-    const randomIndex = Math.floor(Math.random() * allPlayers.length);
-
-    // Return the randomly picked player
-    return allPlayers[randomIndex];
+    return candidates[Math.floor(Math.random() * candidates.length)];
 }
 
 /**
@@ -961,18 +1009,19 @@ function freezeAsteroids() {
 }
 
 /**
- * Checks for collisions between particles and asteroids and alters the asteroid's course.
+ * Checks for collisions between a particle and the asteroids and alters the asteroids' course.
  * @param {Object} ptl - The particle to check collision for.
+ * @param {number} delta - The time elapsed since the last frame.
  */
-function checkParticleAsteroidCollisions(ptl) {
+function checkParticleAsteroidCollisions(ptl, delta) {
     asteroidGroup.children.forEach((asteroid) => {
         if (asteroid.geometry.boundingSphere === null) {
             asteroid.geometry.computeBoundingSphere();
         }
         const asteroidRadius = asteroid.geometry.boundingSphere.radius;
 
-        if (ptl.position.distanceTo(asteroid.position) < asteroidRadius) {
-            alterAsteroidCourse(asteroid, ptl.velocity);
+        if (ptl.position.distanceToSquared(asteroid.position) < asteroidRadius * asteroidRadius) {
+            alterAsteroidCourse(asteroid, ptl.velocity, delta * 60);
         }
     });
 }
@@ -981,12 +1030,13 @@ function checkParticleAsteroidCollisions(ptl) {
  * Alters the course of an asteroid with a given force.
  * @param {THREE.Mesh} asteroid - The asteroid to alter.
  * @param {THREE.Vector3} force - The force to apply.
+ * @param {number} [step] - Frames at 60 fps covered by this update (1 = one frame).
  */
-function alterAsteroidCourse(asteroid, force) {
+function alterAsteroidCourse(asteroid, force, step = 1) {
     if (!asteroid.velocity) {
         asteroid.velocity = new THREE.Vector3();
     }
-    asteroid.velocity.add(force.clone().multiplyScalar(0.001));
+    asteroid.velocity.addScaledVector(force, 0.001 * step);
 }
 
 /**
@@ -994,29 +1044,18 @@ function alterAsteroidCourse(asteroid, force) {
  * @param {number} d - The time elapsed since the last frame.
  */
 function updateBullets(d) {
-    // private function to check bullets
-    function checkBullets(bullet, index, bulletsArray) {
-        bullet.life -= d;
-
-        if (bullet.life <= 0) {
-            scene.remove(bullet.mesh);
-            scene.remove(bullet.light);
-            bulletsArray.splice(index, 1);
-            return;
-        }
-        bullet.mesh.position.add(bullet.mesh.velocity);
-        bullet.light.position.add(bullet.mesh.velocity);
-        wrapPosition(bullet.mesh);
-        wrapPosition(bullet.light);
-    }
-
-    player.bullets.forEach((bullet, index) => {
-        checkBullets(bullet, index, player.bullets);
-    });
-
-    players.forEach((p) => {
-        p.bullets.forEach((bullet, index) => {
-            checkBullets(bullet, index, p.bullets);
+    const step = d * 60; // bullet speed is in units per frame at 60 fps
+    getAllPlayers().forEach((p) => {
+        p.bullets = p.bullets.filter((bullet) => {
+            bullet.life -= d;
+            if (bullet.life <= 0) {
+                removeBullet(bullet);
+                return false;
+            }
+            bullet.mesh.position.addScaledVector(bullet.mesh.velocity, step);
+            wrapPosition(bullet.mesh);
+            if (bullet.light) bullet.light.position.copy(bullet.mesh.position);
+            return true;
         });
     });
 }
@@ -1045,17 +1084,8 @@ function warpPlayer(p) {
     const randomX = Math.random() * (playFieldBounds.xMax - playFieldBounds.xMin) + playFieldBounds.xMin;
     const randomY = Math.random() * (playFieldBounds.yMax - playFieldBounds.yMin) + playFieldBounds.yMin;
 
-    if (p.gamepadIndex !== null) {
-        players.forEach((p) => {
-            if (p === p) {
-                p.playerMesh.position.set(randomX, randomY, 0);
-                p.warpDelay = 0;
-            }
-        });
-    } else {
-        player.playerMesh.position.set(randomX, randomY, 0);
-        player.warpDelay = 0;
-    }
+    p.playerMesh.position.set(randomX, randomY, 0);
+    p.warpDelay = 0;
     playSound(warpSound);
 }
 
@@ -1064,8 +1094,9 @@ function warpPlayer(p) {
  * @param {number} delta - The time elapsed since the last frame.
  */
 function updateAsteroids(delta) {
+    const step = delta * 60; // velocity is in units per frame at 60 fps
     asteroidGroup.children.forEach((asteroid) => {
-        asteroid.position.add(asteroid.velocity);
+        asteroid.position.addScaledVector(asteroid.velocity, step);
         wrapPosition(asteroid);
         asteroid.rotation.x += asteroid.rotationSpeed.x * delta;
         asteroid.rotation.y += asteroid.rotationSpeed.y * delta;
@@ -1078,29 +1109,31 @@ function updateAsteroids(delta) {
  */
 function animate() {
     if (endScreen) return;
-    const d = clock.getDelta(); // Time since last frame
+    const rawDelta = clock.getDelta(); // Time since last frame
+    const d = Math.min(rawDelta, MAX_FRAME_TIME);
 
-    document.getElementById("fps").innerText = "FPS:" + Math.floor(1 / d);
+    if (debugMode && rawDelta > 0)
+        document.getElementById("fps").innerText = "FPS:" + Math.floor(1 / rawDelta);
     starField.material.uniforms.time.value += d;
 
-    // Update saucer position
+    Saucer.updateSpawner(d);
     if (saucer) {
-        saucer.bullets.forEach(bullet => bullet.update(d));
-        saucer.update(d, clock.getElapsedTime() * 1000);
+        saucer.update(d, clock.elapsedTime * 1000);
     }
 
-    //players.forEach(p => {}); // template
     handleGamepadInput(d);
     updateAsteroids(d);
     updateBullets(d);
     updateParticles(d);
     updateThrustLights(d);
+    updateExplosionLights(d);
     checkBulletAsteroidCollisions();
     checkPlayerAsteroidCollisions();
     checkAsteroidsCleared();
     updateKBPlayer(d);
-    checkMusic();
+    checkMusicThrottled();
 
     renderer.render(scene, camera);
-    requestAnimationFrame(animate);
+    if (!endScreen)
+        animationFrameId = requestAnimationFrame(animate);
 }

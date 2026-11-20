@@ -2,6 +2,8 @@
 <html lang="en-us">
 <head>
     <title>GPT 3D Asteroids Game</title>
+    <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+    <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Exo+2&display=swap" rel="stylesheet">
@@ -30,7 +32,7 @@
         <div id="player3Lives" class="livesDisplay"></div>
     </div>
 </div>
-<div id="debug" style="display: none">
+<div id="debug">
     <div id="dbgInvul"></div>
     <div id="dbgMisc"></div>
     <div id="fps"></div>
@@ -38,7 +40,7 @@
 
 <!-- Start Screen -->
 <div id="startScreen">
-    <h1 style="font-size: xxx-large;">GPT 3D Asteroids</h1>
+    <h1 class="title">GPT 3D Asteroids</h1>
     <p>
         Shoot asteroids to score points. Additional Life granted every 10,000 points.
     </p>
@@ -49,7 +51,7 @@
         <li><b>Left:</b> rotate counter-clockwise</li>
         <li><b>Right:</b> rotate clockwise</li>
         <li><b>Space:</b> Fire bullets</li>
-        <li><b>CRTL:</b> warp to a random location on screen</li>
+        <li><b>CTRL:</b> warp to a random location on screen</li>
     </ul>
     <p>Gamepad controls:</p>
     <ul>
@@ -61,18 +63,17 @@
         <li><b>Button 2(B):</b> warp to a random location on screen</li>
     </ul>
     <p>Press 'Start' or 'Enter' to ready and 'Fire' to start.<br>There are a few secrets to discover, can you find them?</p>
-    <button title="StartGame" onclick="startGame()">Start Game</button>
+    <button id="startButton" title="StartGame">Start Game</button>
 </div>
 <!-- Game Over Screen -->
-<div id="gameOverScreen"
-     style="position: absolute; width: 100%; height: 100%; background: black; color: white; justify-content: center; align-items: center; flex-direction: column; display: none;">
+<div id="gameOverScreen">
     <div id="goPanel">
         <p id="finalScore"></p>
-        <button title="Restart" onclick="restartGame()">Restart</button>
+        <button id="restartButton" title="Restart">Restart</button>
     </div>
 </div>
 <!-- Player Ready display -->
-<div id="playerStatus" class="hud" style="display: none;font-family: 'Exo 2',sans-serif;">
+<div id="playerStatus" class="hud">
     <div>
         <div id="player" class="scoreDisplay">Player KB Status:</div>
     </div>
@@ -89,16 +90,22 @@
         <div id="player3" class="scoreDisplay">Player 4 Status:</div>
     </div>
 </div>
-<!-- Scripts --->
-<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/OBJLoader.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/tone"></script>
-<script src="https://cdn.jsdelivr.net/combine/npm/tone@14.7.58,npm/@magenta/music@1.23.1/es6/core.js,npm/focus-visible@5,npm/html-midi-player@1.4.0"></script>
-<midi-player src="sounds/MegaMan2-MetalManStage.mid" sound-font style="display: none"></midi-player>
-<script src="InvulnerablePhase.js"></script>
-<script src="Particles.js"></script>
-<script src="Player.js"></script>
-<script src="Saucer.js"></script>
-<script src="a3d.js"></script>
+<!-- Scripts -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"
+        integrity="sha384-CI3ELBVUz9XQO+97x6nwMDPosPR5XvsxW2ua7N1Xeygeh1IxtgqtCkGfQY9WWdHu"
+        crossorigin="anonymous" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/OBJLoader.js"
+        integrity="sha384-UWFC8mrevmKCZhKbJ/8/dqLrRAvHArRwJCKjwruJuXyhsebGMFsIK5zrn+R9r+fT"
+        crossorigin="anonymous" defer></script>
+<script src="https://cdn.jsdelivr.net/combine/npm/tone@14.7.58,npm/@magenta/music@1.23.1/es6/core.js,npm/focus-visible@5.2.1,npm/html-midi-player@1.4.0"
+        integrity="sha384-I8SWLr3dLrUsPqFKkCQE+Juud4BGlDe0nRKevlW4bHbMPhfKZGZq/0neTID/obid"
+        crossorigin="anonymous" defer></script>
+<midi-player src="sounds/MegaMan2-MetalManStage.mid" sound-font></midi-player>
+<script src="InvulnerablePhase.js" defer></script>
+<script src="Lights.js" defer></script>
+<script src="Particles.js" defer></script>
+<script src="Player.js" defer></script>
+<script src="Saucer.js" defer></script>
+<script src="a3d.js" defer></script>
 </body>
 </html>

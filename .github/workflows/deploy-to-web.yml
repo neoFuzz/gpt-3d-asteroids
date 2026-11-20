@@ -32,4 +32,4 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Deploy with rsync
-        run: rsync -avz ./ ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}:/var/www/html/asteroids/
+        run: rsync -avz --exclude=".git/" --exclude=".github/" --exclude=".idea/" --exclude=".gitignore" --exclude="tests/" --exclude="node_modules/" --exclude="package.json" --exclude="package-lock.json" ./ ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}:/var/www/html/asteroids/

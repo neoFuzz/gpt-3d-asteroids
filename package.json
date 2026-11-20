@@ -1,0 +1,12 @@
+{
+  "name": "gpt-asteroids-3d",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A 3D asteroids game mostly generated with ChatGPT",
+  "scripts": {
+    "test": "node --test tests/"
+  },
+  "devDependencies": {
+    "puppeteer-core": "^25.18.1"
+  }
+}
