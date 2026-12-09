@@ -278,12 +278,36 @@ window.onload = () => {
 };
 
 /**
+ * Validates a (possibly relative) URL and returns its absolute form.
+ * @param {string} baseUrl - The URL to validate.
+ * @returns {string} - The validated absolute URL.
+ */
+function buildValidatedUrl(baseUrl) {
+    try {
+        if (baseUrl.includes('../') || /%2e%2e/i.test(baseUrl)) {
+            throw new Error('Invalid path');
+        }
+        const url = new URL(baseUrl, window.location.href);
+        const allowedDomains = [window.location.hostname];
+        if (!allowedDomains.includes(url.hostname)) {
+            throw new Error('Invalid host');
+        }
+        if (!['http:', 'https:'].includes(url.protocol)) {
+            throw new Error('Invalid protocol');
+        }
+        return url.href;
+    } catch {
+        throw new Error('Invalid URL');
+    }
+}
+
+/**
  * Loads a sound from the specified URL and decodes it into an AudioBuffer.
  * @param {string} url - The URL of the sound file.
  * @returns {Promise<AudioBuffer>} - A promise that resolves to the decoded audio buffer.
  */
 function loadSound(url) {
-    return fetch(url)
+    return fetch(buildValidatedUrl(url))
         .then(response => response.arrayBuffer())
         .then(arrayBuffer => audioContext.decodeAudioData(arrayBuffer));
 }
